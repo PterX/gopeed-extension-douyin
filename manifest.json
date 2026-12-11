@@ -1,0 +1,30 @@
+{
+  "name": "gopeed-extension-douyin",
+  "author": "aradia0001",
+  "title": "抖音视频下载",
+  "description": "在 Gopeed 中粘贴国内抖音的公开作品链接，下载单条视频。",
+  "version": "1.0.0",
+  "homepage": "https://github.com/aradia0001/gopeed-extension-douyin",
+  "repository": {
+    "url": "https://github.com/aradia0001/gopeed-extension-douyin"
+  },
+  "scripts": [
+    {
+      "event": "onResolve",
+      "match": {
+        "urls": [
+          "https://v.douyin.com/*",
+          "https://douyin.com/video/*",
+          "https://www.douyin.com/video/*",
+          "https://www.douyin.com/share/video/*",
+          "https://www.iesdouyin.com/share/video/*",
+          "https://iesdouyin.com/share/video/*",
+          "https://www.douyin.com/user/*",
+          "https://www.douyin.com/jingxuan*",
+          "https://www.douyin.com/discover*"
+        ]
+      },
+      "entry": "index.js"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/manifest.json
+!/index.js
+!/tests/
+/tests/*
+!/tests/extension.test.cjs
