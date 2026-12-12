@@ -2,8 +2,8 @@
   "name": "gopeed-extension-douyin",
   "author": "aradia0001",
   "title": "抖音视频下载",
-  "description": "在 Gopeed 中粘贴国内抖音的公开作品链接，下载单条视频。",
-  "version": "1.0.0",
+  "description": "下载国内抖音公开视频，支持自动或指定画质。",
+  "version": "1.1.0",
   "homepage": "https://github.com/aradia0001/gopeed-extension-douyin",
   "repository": {
     "url": "https://github.com/aradia0001/gopeed-extension-douyin"
@@ -25,6 +25,49 @@
         ]
       },
       "entry": "index.js"
+    }
+  ],
+  "settings": [
+    {
+      "title": "默认画质",
+      "type": "string",
+      "name": "quality",
+      "options": [
+        {
+          "label": "自动",
+          "value": "auto"
+        },
+        {
+          "label": "2160P",
+          "value": "2160"
+        },
+        {
+          "label": "1440P",
+          "value": "1440"
+        },
+        {
+          "label": "1080P",
+          "value": "1080"
+        },
+        {
+          "label": "720P",
+          "value": "720"
+        },
+        {
+          "label": "540P",
+          "value": "540"
+        },
+        {
+          "label": "480P",
+          "value": "480"
+        },
+        {
+          "label": "360P",
+          "value": "360"
+        }
+      ],
+      "value": "auto",
+      "description": "自动从高到低检查播放地址。手动指定时只尝试所选档位。"
     }
   ]
 }

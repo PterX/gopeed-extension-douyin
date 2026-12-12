@@ -88,7 +88,7 @@
       }
     }
 
-    function readPlaybackAddresses(video) {
+    function readPlaybackAddresses(source) {
       const addresses = new Set();
       function append(source, depth = 0) {
         if (!source || depth > 4 || addresses.size >= 15) return;
@@ -108,18 +108,40 @@
         }
       }
 
-      append(video.play_addr_h264 || video.playAddrH264);
-      append(video.play_addr || video.playAddr);
+      append(source);
       return [...addresses];
     }
 
     function acceptDetail(body) {
       const detail = body && body.aweme_detail;
       if (!detail || String(detail.aweme_id) !== id || !detail.video) return;
-      const addresses = readPlaybackAddresses(detail.video);
-      if (addresses.length) {
+      const video = detail.video;
+      const variants = [];
+      function add(addr, rate, h264) {
+        if (!addr) return;
+        const urls = readPlaybackAddresses(addr);
+        if (!urls.length) return;
+        const width = Number(addr.width || rate.width || 0);
+        const height = Number(addr.height || rate.height || 0);
+        const gear = /(?:^|_)([0-9]{3,4})(?:p|_|$)/i.exec(rate.gear_name || rate.gearName || "");
+        variants.push({
+          urls, width, height, tier: gear ? Number(gear[1]) : Math.min(width, height),
+          bitrate: Number(rate.bit_rate || rate.bitRate || 0), h264,
+        });
+      }
+      const rates = video.bit_rate || video.bitRate;
+      if (Array.isArray(rates)) {
+        for (const rate of rates.slice(0, 64)) {
+          if (!rate || rate.is_dash || rate.isDash || (rate.format && rate.format !== "mp4")) continue;
+          add(rate.play_addr || rate.playAddr, rate,
+            !(rate.is_h265 || rate.is_bytevc1 || rate.isH265 || rate.isBytevc1));
+        }
+      }
+      add(video.play_addr_h264 || video.playAddrH264, {}, true);
+      add(video.play_addr || video.playAddr, {}, false);
+      if (variants.length) {
         // Keep only fields needed for this download. The response stays on the page.
-        window.__gopeedDouyinPlayback = { id, title: detail.desc, addresses };
+        window.__gopeedDouyinPlayback = { id, title: detail.desc, variants };
       }
     }
 
@@ -170,7 +192,7 @@
         if (view.origin !== "https://" + desktopHost || !match || match[1] !== id) {
           break;
         }
-        if (view.playback && view.playback.id === id && Array.isArray(view.playback.addresses)) {
+        if (view.playback && view.playback.id === id && Array.isArray(view.playback.variants)) {
           return view.playback;
         }
         if (attempt < 17) await new Promise((resolve) => setTimeout(resolve, 450));
@@ -210,9 +232,9 @@
     }
   }
 
-  async function checkMedia(start, referer) {
+  async function checkMedia(start, referer, timeoutMs) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     let url = start;
     try {
       for (let hop = 0; hop < 3; hop++) {
@@ -253,7 +275,31 @@
     return [...safe].slice(0, 70).join("").trim() || "抖音视频";
   }
 
+  function qualityGroups(variants) {
+    const groups = new Map();
+    const seen = new Set();
+    for (const v of variants) {
+      const tier = Number.isInteger(v.tier) && v.tier > 0 && v.tier <= 9999 ? v.tier : 0;
+      for (const raw of v.urls.slice(0, 15)) {
+        const url = mediaLink(raw);
+        if (!url || seen.has(url)) continue;
+        seen.add(url);
+        if (!groups.has(tier)) groups.set(tier, []);
+        groups.get(tier).push({ ...v, url });
+      }
+    }
+    for (const group of groups.values()) {
+      group.sort((a, b) => Number(b.h264) - Number(a.h264) || b.bitrate - a.bitrate);
+    }
+    return groups;
+  }
+
+  function label(tier) {
+    return tier ? tier + "P" : "原播放地址（档位未知）";
+  }
+
   gopeed.events.onResolve(async (ctx) => {
+    const deadline = Date.now() + 55000;
     const target = parsePageLink(ctx.req.url);
     if (!target) throw new MessageError("请粘贴一条国内抖音的 HTTPS 视频链接。");
     const webview = gopeed.runtime && gopeed.runtime.webview;
@@ -264,21 +310,42 @@
     const id = target.id || await resolveShortLink(target.short);
     const playback = await readPlayback(webview, id);
     const referer = canonicalUrl(id);
-    const addresses = new Set(playback.addresses.slice(0, 15).map((address) => mediaLink(address)).filter(Boolean));
-    for (const address of [...addresses].slice(0, 4)) {
-      const media = await checkMedia(address, referer);
-      if (!media) continue;
-      const filename = fileTitle(playback.title) + " [" + id + "].mp4";
-      ctx.res = {
-        name: filename,
-        files: [{
-          name: filename,
-          size: media.size,
-          req: { url: media.url, extra: { header: { Referer: referer } } },
-        }],
-      };
-      return;
+    const groups = qualityGroups(playback.variants);
+    const tiers = [...groups.keys()].sort((a, b) => b - a);
+    const quality = gopeed.settings?.quality || "auto";
+    const auto = quality === "auto";
+    const available = tiers.map(label).join("、") || "无";
+    const selected = tiers.filter(t => auto || (t && String(t) === quality));
+    if (!auto && !selected.length) {
+      throw new MessageError("指定画质不可用。可选档位：" + available + "。请重新选择。");
     }
-    throw new MessageError("抖音返回的视频地址暂不可用，请稍后重新创建下载任务。");
+    // Share the remaining event time across tiers, reserving time for lower ones.
+    for (const [index, tier] of selected.entries()) {
+      const remaining = deadline - Date.now();
+      const until = Date.now() + Math.floor(remaining / (selected.length - index));
+      for (const v of groups.get(tier).slice(0, 4)) {
+        const timeoutMs = Math.min(3500, until - Date.now());
+        if (timeoutMs < 1) break;
+        const media = await checkMedia(v.url, referer, timeoutMs);
+        if (!media) continue;
+        const downgraded = auto && tier < tiers[0];
+        const dimensions = v.width && v.height ? " " + v.width + "x" + v.height : "";
+        const suffix = tier || downgraded
+          ? " [" + (downgraded ? "自动降档 " : "") + label(tier) + dimensions + "]" : "";
+        const filename = fileTitle(playback.title) + " [" + id + "]" + suffix + ".mp4";
+        ctx.res = {
+          name: filename,
+          files: [{
+            name: filename, size: media.size,
+            req: {
+              url: media.url, extra: { header: { Referer: referer } },
+            },
+          }],
+        };
+        return;
+      }
+    }
+    throw new MessageError(auto ? "所有可尝试的画质均失败，请稍后重试。"
+      : "指定画质的地址检查失败。页面提供：" + available + "。请重新选择。");
   });
 })();

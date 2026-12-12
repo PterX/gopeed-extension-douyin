@@ -26,7 +26,7 @@ function setup(overrides = {}) {
   const view = {
     origin: "https://www.douyin.com",
     path: "/video/" + id,
-    playback: { id, title: "示例作品", addresses: [cdn] },
+    playback: { id, title: "示例作品", variants: [{ urls: [cdn] }] },
     ...overrides.view,
   };
   const page = {
@@ -51,6 +51,7 @@ function setup(overrides = {}) {
     },
     clearTimeout: () => {},
     gopeed: {
+      settings: { quality: overrides.quality },
       events: { onResolve: (handler) => { resolve = handler; } },
       runtime: { webview: { isAvailable: () => !overrides.unavailable, open: async () => page } },
     },
@@ -137,7 +138,7 @@ test("blocks a share redirect to a domain outside the official list", async () =
 
 test("does not fetch media for the wrong video or a mismatched page origin", async () => {
   for (const view of [
-    { playback: { id: "7000000000000000002", addresses: [cdn] } },
+    { playback: { id: "7000000000000000002", variants: [{ urls: [cdn] }] } },
     { origin: "https://example.test" },
   ]) {
     const { calls, resolve } = setup({ view });
@@ -152,13 +153,13 @@ test("filters unofficial or credential-bearing media URLs before requests", asyn
     view: {
       playback: {
         id,
-        addresses: [
+        variants: [{ urls: [
           "https://douyinvod.com.example.test/movie.mp4",
           "https://viewer:pass@douyinvod.com/movie.mp4",
           "https://video-test.douyinvod.com:8443/movie.mp4",
           "https://127.0.0.1/example.mp4",
           cdn,
-        ],
+        ] }],
       },
     },
   });
@@ -169,7 +170,7 @@ test("filters unofficial or credential-bearing media URLs before requests", asyn
 test("rejects wrong content and unofficial media redirects before trying an alternate", async () => {
   const third = "https://third-test.douyinvod.com/public/mock.mp4";
   const { calls, resolve } = setup({
-    view: { playback: { id, title: "../A:B\u202e", addresses: [cdn, alternate, third] } },
+    view: { playback: { id, title: "../A:B\u202e", variants: [{ urls: [cdn, alternate, third] }] } },
     fetch: (url) => {
       if (url === cdn) {
         return new Response("<html>not a video</html>", { headers: { "Content-Type": "video/mp4" } });
@@ -212,7 +213,10 @@ test("the page observer keeps only title and playback addresses for the current 
       aweme_id: id,
       desc: "示例作品",
       author: { name: "TEST_DISCARDED_FIELD" },
-      video: { play_addr: { url_list: [cdn] } },
+      video: { play_addr: { url_list: [cdn] }, bit_rate: [
+        { gear_name: "normal_540_0", play_addr: { url_list: [alternate], width: 576, height: 768 } },
+        { is_dash: 1, play_addr: { url_list: [cdn] } },
+      ] },
     },
   };
   const page = {
@@ -235,6 +239,39 @@ test("the page observer keeps only title and playback addresses for the current 
   assert.deepEqual(JSON.parse(JSON.stringify(page.__gopeedDouyinPlayback)), {
     id,
     title: "示例作品",
-    addresses: [cdn],
+    variants: [
+      { urls: [alternate], width: 576, height: 768, tier: 540, bitrate: 0, h264: true },
+      { urls: [cdn], width: 0, height: 0, tier: 0, bitrate: 0, h264: false },
+    ],
   });
+});
+
+const low = "https://low-test.douyinvod.com/mock.mp4";
+const variants = [
+  { tier: 540, width: 576, height: 768, urls: [low] },
+  { tier: 1080, width: 1080, height: 1440, urls: [cdn] },
+  { tier: 720, width: 720, height: 960, urls: [alternate] },
+];
+const view = { playback: { id, variants } };
+
+test("auto tries higher tiers first and reports the actual lower variant", async () => {
+  assert.equal(manifest.settings[0].value, "auto");
+  const { resolve, calls } = setup({ view, fetch: url => url === low ? mediaResponse() : new Response("bad") });
+  const file = (await resolve(canonical)).files[0];
+  assert.deepEqual(calls.requests.map(r => r.url), [cdn, alternate, low]);
+  assert.match(file.name, /自动降档 540P 576x768/);
+});
+
+test("single tier and manual choice never silently change quality", async () => {
+  const single = { playback: { id, variants: [variants[2]] } };
+  const { resolve, calls } = setup({ view: single, quality: "1080" });
+  await assert.rejects(resolve(canonical), /可选档位：720P/);
+  assert.equal(calls.requests.length, 0);
+  const result = await setup({ view: single }).resolve(canonical);
+  assert.match(result.name, /720P 720x960/);
+  assert.doesNotMatch(result.name, /降档/);
+  const manual = setup({ view, quality: "720", fetch: () => new Response("invalid") });
+  await assert.rejects(manual.resolve(canonical), /1080P、720P、540P/);
+  assert.deepEqual(manual.calls.requests.map(r => r.url), [alternate]);
+  await assert.rejects(setup({ view, fetch: () => new Response("bad") }).resolve(canonical), /所有可尝试/);
 });
