@@ -99,10 +99,64 @@
     const mixStates = Object.create(null);
     let activeMixId = pageMixId;
 
-    // Prevent headless WebView media autoplay from decoding video streams in the background.
+    // Prevent headless WebView from attaching or decoding media streams in GStreamer,
+    // which can crash WebKitWebProcess on some videos before collection pagination completes.
     try {
       if (typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype) {
         HTMLMediaElement.prototype.play = function () { return Promise.resolve(); };
+        HTMLMediaElement.prototype.load = function () {};
+        try {
+          Object.defineProperty(HTMLMediaElement.prototype, "src", {
+            configurable: true,
+            get() { return ""; },
+            set() {},
+          });
+        } catch (_) {}
+        try {
+          Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+            configurable: true,
+            get() { return null; },
+            set() {},
+          });
+        } catch (_) {}
+      }
+      if (typeof HTMLSourceElement !== "undefined" && HTMLSourceElement.prototype) {
+        try {
+          Object.defineProperty(HTMLSourceElement.prototype, "src", {
+            configurable: true,
+            get() { return ""; },
+            set() {},
+          });
+        } catch (_) {}
+      }
+      if (typeof Element !== "undefined" && Element.prototype && typeof Element.prototype.setAttribute === "function") {
+        const originalSetAttribute = Element.prototype.setAttribute;
+        Element.prototype.setAttribute = function (name, value) {
+          if (/^src$/i.test(String(name)) &&
+              (this.tagName === "VIDEO" || this.tagName === "AUDIO" || this.tagName === "SOURCE")) {
+            return;
+          }
+          return originalSetAttribute.apply(this, arguments);
+        };
+      }
+      if (typeof SourceBuffer !== "undefined" && SourceBuffer.prototype) {
+        SourceBuffer.prototype.appendBuffer = function () {};
+      }
+      if (typeof navigator !== "undefined" && navigator.mediaDevices) {
+        try {
+          navigator.mediaDevices.enumerateDevices = function () { return Promise.resolve([]); };
+        } catch (_) {}
+        try {
+          Object.defineProperty(navigator.mediaDevices, "enumerateDevices", {
+            configurable: true,
+            value: function () { return Promise.resolve([]); },
+          });
+        } catch (_) {}
+      }
+      if (typeof MediaDevices !== "undefined" && MediaDevices.prototype) {
+        try {
+          MediaDevices.prototype.enumerateDevices = function () { return Promise.resolve([]); };
+        } catch (_) {}
       }
     } catch (_) {}
 

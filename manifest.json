@@ -3,7 +3,7 @@
   "author": "aradia0001",
   "title": "抖音视频下载",
   "description": "下载国内抖音公开视频与合集，支持自动或指定画质。",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "homepage": "https://github.com/aradia0001/gopeed-extension-douyin",
   "repository": {
     "url": "https://github.com/aradia0001/gopeed-extension-douyin"

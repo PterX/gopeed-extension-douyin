@@ -794,3 +794,72 @@ test("observer and pagination support /aweme/v1/web/series/aweme/ with series_id
   assert.equal(executedUrls.length, 1);
   assert.match(executedUrls[0], /cursor=2/);
 });
+
+test("page observer stubs media playback and device enumeration to prevent headless WebKit crashes", async () => {
+  const { calls, resolve } = setup();
+  await resolve(canonical);
+
+  let nativePlayCalled = false;
+  let nativeLoadCalled = false;
+  let nativeSrcSet = false;
+  let nativeAppendCalled = false;
+  let nativeEnumerateCalled = false;
+  const setAttrCalls = [];
+
+  class HTMLMediaElement {
+    play() { nativePlayCalled = true; }
+    load() { nativeLoadCalled = true; }
+    set src(_) { nativeSrcSet = true; }
+    get src() { return "native"; }
+  }
+  class HTMLSourceElement {
+    set src(_) { nativeSrcSet = true; }
+    get src() { return "native"; }
+  }
+  class Element {
+    constructor(tagName) { this.tagName = tagName; }
+    setAttribute(name, value) { setAttrCalls.push([this.tagName, name, value]); }
+  }
+  class SourceBuffer {
+    appendBuffer() { nativeAppendCalled = true; }
+  }
+  class MediaDevices {
+    async enumerateDevices() { nativeEnumerateCalled = true; return [{ kind: "audioinput" }]; }
+  }
+  const mediaDevices = new MediaDevices();
+  class FakeXHR { open() {} send() {} }
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    location: new URL(canonical),
+    fetch: async () => ({ ok: false }),
+    XMLHttpRequest: FakeXHR,
+    HTMLMediaElement,
+    HTMLSourceElement,
+    Element,
+    SourceBuffer,
+    MediaDevices,
+    navigator: { mediaDevices },
+  };
+  sandbox.window = sandbox;
+  runInNewContext(calls.init, sandbox);
+
+  const video = new HTMLMediaElement();
+  await video.play();
+  video.load();
+  video.src = "https://example.test/video.mp4";
+  const source = new HTMLSourceElement();
+  source.src = "https://example.test/video.mp4";
+  new Element("VIDEO").setAttribute("src", "https://example.test/video.mp4");
+  new Element("IMG").setAttribute("src", "https://example.test/cover.jpg");
+  new SourceBuffer().appendBuffer(new Uint8Array([1]));
+  const devices = await mediaDevices.enumerateDevices();
+
+  assert.equal(nativePlayCalled, false);
+  assert.equal(nativeLoadCalled, false);
+  assert.equal(nativeSrcSet, false);
+  assert.equal(nativeAppendCalled, false);
+  assert.equal(nativeEnumerateCalled, false);
+  assert.deepEqual(Array.from(devices), []);
+  assert.deepEqual(setAttrCalls, [["IMG", "src", "https://example.test/cover.jpg"]]);
+});
