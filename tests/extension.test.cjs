@@ -863,3 +863,150 @@ test("page observer stubs media playback and device enumeration to prevent headl
   assert.deepEqual(Array.from(devices), []);
   assert.deepEqual(setAttrCalls, [["IMG", "src", "https://example.test/cover.jpg"]]);
 });
+
+test("event-driven mode waits for ready hash signal, paginates in-page, and calls execute only once", async () => {
+  const pagesByCursor = {
+    0: {
+      status_code: 0,
+      cursor: 2,
+      has_more: 1,
+      aweme_list: [
+        { aweme_id: id, desc: "第1集", mix_info: { mix_id: mixId, mix_name: "事件合集", statis: { current_episode: 1 } }, video: { play_addr: { url_list: [cdn] } } },
+        { aweme_id: id2, desc: "第2集", mix_info: { mix_id: mixId, mix_name: "事件合集", statis: { current_episode: 2 } }, video: { play_addr: { url_list: [cdn2] } } },
+      ],
+    },
+    2: {
+      status_code: 0,
+      cursor: 3,
+      has_more: 0,
+      aweme_list: [
+        { aweme_id: id3, desc: "第3集", mix_info: { mix_id: mixId, mix_name: "事件合集", statis: { current_episode: 3 } }, video: { play_addr: { url_list: [cdn3] } } },
+      ],
+    },
+  };
+
+  let sandbox;
+  let initScript = "";
+  let executeCalls = 0;
+  let unsubscribed = 0;
+  const listeners = new Map();
+
+  class EventXHR {
+    open(method, url) { this._url = url; this._listeners = []; }
+    setRequestHeader() {}
+    addEventListener(type, fn) { if (type === "load") this._listeners.push(fn); }
+    send() {
+      const parsed = new URL(this._url, sandbox.location.href);
+      const cursor = Number(parsed.searchParams.get("cursor"));
+      const payload = pagesByCursor[cursor];
+      this.status = payload ? 200 : 404;
+      this.responseURL = parsed.href;
+      this.responseText = payload ? JSON.stringify(payload) : "";
+      for (const fn of this._listeners) fn.call(this);
+      if (typeof this.onload === "function") this.onload();
+    }
+  }
+
+  const pageMock = {
+    on: async (event, handler) => {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event).add(handler);
+      return () => {
+        unsubscribed++;
+        listeners.get(event).delete(handler);
+      };
+    },
+    addInitScript: async (script) => { initScript = script; },
+    goto: async () => {
+      const loc = new URL(canonical);
+      const locationProxy = {
+        get origin() { return loc.origin; },
+        get pathname() { return loc.pathname; },
+        get href() { return loc.href; },
+        get hash() { return loc.hash; },
+        set hash(val) {
+          loc.hash = val;
+          for (const fn of (listeners.get("url-changed") || [])) {
+            fn({ url: loc.href, sameDocument: true });
+          }
+        },
+      };
+      sandbox = {
+        URL,
+        URLSearchParams,
+        setTimeout,
+        clearTimeout,
+        location: locationProxy,
+        XMLHttpRequest: EventXHR,
+        fetch: async (url) => ({
+          ok: true,
+          url,
+          clone: () => ({ json: async () => ({
+            aweme_detail: {
+              aweme_id: id,
+              desc: "第1集",
+              mix_info: { mix_id: mixId, mix_name: "事件合集", statis: { current_episode: 1, updated_to_episode: 3 } },
+              video: { play_addr: { url_list: [cdn] } },
+            },
+          }) }),
+        }),
+      };
+      sandbox.window = sandbox;
+      runInNewContext(initScript, sandbox);
+      // Simulate page loading detail & first mix page asynchronously after goto returns.
+      setImmediate(async () => {
+        await sandbox.fetch("https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=" + id);
+        const initXhr = new sandbox.XMLHttpRequest();
+        initXhr.open("GET", "https://www.douyin.com/aweme/v1/web/mix/aweme/?mix_id=" + mixId + "&cursor=0&count=2", true);
+        initXhr.send();
+      });
+    },
+    execute: async (fn, ...args) => {
+      executeCalls++;
+      const compiled = runInNewContext("(" + fn.toString() + ")", sandbox);
+      return await compiled(...args);
+    },
+    close: async () => {},
+  };
+
+  const { resolve } = setup({ page: pageMock });
+  const res = await resolve(canonical);
+  assert.equal(res.name, "事件合集");
+  assert.deepEqual(Array.from(res.files, (f) => f.req.url), [cdn, cdn2, cdn3]);
+  assert.equal(executeCalls, 1);
+  assert.equal(unsubscribed, 1);
+});
+
+test("event-driven mode times out cleanly without calling page.execute", async () => {
+  let executeCalls = 0;
+  let closed = 0;
+  const pageMock = {
+    on: async () => () => {},
+    addInitScript: async () => {},
+    goto: async () => {},
+    execute: async () => { executeCalls++; return null; },
+    close: async () => { closed++; },
+  };
+  const calls = { requests: [], navigation: [], closed: 0 };
+  let resolve;
+  const globals = {
+    URL,
+    AbortController,
+    MessageError: Error,
+    fetch: async () => mediaResponse(),
+    setTimeout: (callback) => { queueMicrotask(callback); return 1; },
+    clearTimeout: () => {},
+    gopeed: {
+      settings: { quality: "auto", resolveCollection: true },
+      events: { onResolve: (handler) => { resolve = handler; } },
+      runtime: { webview: { isAvailable: () => true, open: async () => pageMock } },
+    },
+  };
+  runInNewContext(source, globals);
+  await assert.rejects(async () => {
+    const ctx = { req: { url: canonical } };
+    await resolve(ctx);
+  }, /没有读到/);
+  assert.equal(executeCalls, 0);
+  assert.equal(closed, 1);
+});

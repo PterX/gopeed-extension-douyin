@@ -86,11 +86,14 @@
   }
 
   // Runs inside the extension's own WebView when the public page loads.
-  function observePlayback() {
+  function observePlayback(initOptions, fetchMixPage) {
     if (location.origin !== "https://www.douyin.com") return;
     const videoMatch = /^\/video\/(\d{16,20})\/?$/.exec(location.pathname);
     const collectionMatch = /^\/collection\/(\d{16,20})(?:\/\d+)?\/?$/.exec(location.pathname);
     if (!videoMatch && !collectionMatch) return;
+    const opts = initOptions && typeof initOptions === "object" ? initOptions : {};
+    const autoPaginate = Boolean(opts.autoPaginate);
+    const resolveCollection = opts.resolveCollection !== false;
     const id = videoMatch ? videoMatch[1] : null;
     const pageMixId = collectionMatch ? collectionMatch[1] : null;
     const detailPath = "/aweme/v1/web/aweme/detail";
@@ -98,6 +101,100 @@
     const seriesPath = "/aweme/v1/web/series/aweme";
     const mixStates = Object.create(null);
     let activeMixId = pageMixId;
+    let readySignaled = false;
+    let readySeq = 0;
+    let mixCollectStarted = false;
+    let mixWaitTimer = null;
+
+    function signalReady() {
+      if (!autoPaginate || readySignaled) return;
+      readySignaled = true;
+      if (mixWaitTimer && typeof clearTimeout === "function") {
+        clearTimeout(mixWaitTimer);
+        mixWaitTimer = null;
+      }
+      const emit = () => {
+        try {
+          location.hash = "gopeed_douyin_ready=" + (++readySeq);
+        } catch (_) {}
+      };
+      emit();
+      if (typeof setTimeout === "function") {
+        setTimeout(emit, 300);
+      }
+    }
+
+    async function collectMixInPage(mixId) {
+      if (mixCollectStarted) return;
+      mixCollectStarted = true;
+      if (mixWaitTimer && typeof clearTimeout === "function") {
+        clearTimeout(mixWaitTimer);
+        mixWaitTimer = null;
+      }
+      try {
+        const state = mixStates[mixId];
+        if (!state || typeof fetchMixPage !== "function") {
+          signalReady();
+          return;
+        }
+        const needFromZero = !state.requestsSeen || state.minCursorRequested === null || state.minCursorRequested > 0;
+        const needMoreTail = !needFromZero && state.hasMore && Number.isInteger(state.nextCursor);
+        if (needFromZero || needMoreTail) {
+          const seenCursors = new Set();
+          let cursor = needFromZero ? 0 : state.nextCursor;
+          const pageCount = Number.isInteger(state.pageCount) && state.pageCount > 0 ? state.pageCount : 20;
+          const templateUrl = state.requestUrl || state.detailRequestUrl || "";
+          const preferredTransport = state.transport || state.detailTransport || "xhr";
+          let endpointPath = state.endpointPath || "";
+          let idParam = state.idParam || "";
+          const mixDeadline = Date.now() + 18000;
+
+          for (let pageIndex = 0; pageIndex < 25 && Date.now() < mixDeadline; pageIndex++) {
+            if (seenCursors.has(cursor)) break;
+            seenCursors.add(cursor);
+            let result;
+            try {
+              result = await fetchMixPage(
+                state.mixId,
+                cursor,
+                pageCount,
+                templateUrl,
+                preferredTransport,
+                endpointPath,
+                idParam
+              );
+            } catch (_) {
+              break;
+            }
+            if (!result || !result.ok || result.count === 0) break;
+            if (!endpointPath && result.endpointPath) endpointPath = result.endpointPath;
+            if (!idParam && result.idParam) idParam = result.idParam;
+            if (!result.hasMore) break;
+            if (result.nextCursor === null || result.nextCursor === cursor) break;
+            cursor = result.nextCursor;
+          }
+        }
+      } catch (_) {}
+      signalReady();
+    }
+
+    function scheduleMixCollect(mixId) {
+      if (!autoPaginate || mixCollectStarted || !mixId) return;
+      const state = mixStates[mixId];
+      if (!state) return;
+      if (state.requestsSeen > 0) {
+        collectMixInPage(mixId);
+        return;
+      }
+      if (!mixWaitTimer && typeof setTimeout === "function") {
+        mixWaitTimer = setTimeout(() => {
+          mixWaitTimer = null;
+          collectMixInPage(mixId);
+        }, 3000);
+      } else if (typeof setTimeout !== "function") {
+        collectMixInPage(mixId);
+      }
+    }
 
     // Prevent headless WebView from attaching or decoding media streams in GStreamer,
     // which can crash WebKitWebProcess on some videos before collection pagination completes.
@@ -356,6 +453,13 @@
           upsertMixItem(state, id, detail.desc, meta.episode, variants, true);
         }
         publishMix(state);
+        if (resolveCollection) {
+          scheduleMixCollect(meta.mixId);
+        } else if (variants.length) {
+          signalReady();
+        }
+      } else if (variants.length) {
+        signalReady();
       }
     }
 
@@ -453,6 +557,11 @@
 
       if (activeMixId === mixId) {
         publishMix(state);
+        if (pageMixId && state.requestsSeen > 0 && Object.keys(state.items).length > 0) {
+          scheduleMixCollect(mixId);
+        } else if (!pageMixId && resolveCollection && window.__gopeedDouyinPlayback) {
+          scheduleMixCollect(mixId);
+        }
       }
     }
 
@@ -684,48 +793,137 @@
     return mix;
   }
 
+  async function waitForReadySignal(page, timeoutMs) {
+    let settled = false;
+    let timer = null;
+    let unsubscribe = null;
+    let resolveReady;
+    const readyPromise = new Promise((resolve) => { resolveReady = resolve; });
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolveReady(value);
+    };
+    unsubscribe = await page.on("url-changed", (event) => {
+      const eventUrl = event && typeof event.url === "string" ? event.url : "";
+      if (eventUrl.includes("#gopeed_douyin_ready=")) {
+        finish(true);
+      }
+    });
+    return {
+      wait: () => {
+        if (!settled) {
+          timer = setTimeout(() => finish(false), Math.max(1000, timeoutMs));
+        }
+        return readyPromise;
+      },
+      cleanup: () => {
+        finish(false);
+        if (typeof unsubscribe === "function") {
+          try { unsubscribe(); } catch (_) {}
+        }
+      },
+    };
+  }
+
   async function readPageData(webview, target, resolveCollection, deadline) {
     let page;
     const isCollectionPage = Boolean(target.mixId && !target.id);
     const url = isCollectionPage ? canonicalCollectionUrl(target.mixId) : canonicalUrl(target.id);
+    let signalWatcher = null;
     try {
       page = await webview.open({ headless: true, title: "抖音视频下载" });
-      await page.addInitScript("(" + observePlayback.toString() + ")()");
-      await page.goto(url, { waitUntil: "domcontentloaded", timeoutMs: 12000 });
+      const useEventReady = typeof page.on === "function";
+      const initOpts = {
+        autoPaginate: useEventReady,
+        resolveCollection: Boolean(resolveCollection),
+      };
+      await page.addInitScript(
+        "(" + observePlayback.toString() + ")(" + JSON.stringify(initOpts) + ", " + fetchMixPageInPage.toString() + ")"
+      );
 
-      for (let attempt = 0; attempt < 18; attempt++) {
-        const view = await page.execute(() => ({
-          origin: location.origin,
-          path: location.pathname,
-          playback: window.__gopeedDouyinPlayback || null,
-          mix: window.__gopeedDouyinMix || null,
-        }));
-        if (view.origin !== "https://" + desktopHost) break;
-
-        if (isCollectionPage) {
-          const match = desktopCollectionPath.exec(view.path);
-          if (!match || match[1] !== target.mixId) break;
-          if (view.mix && view.mix.mixId === target.mixId &&
-              view.mix.requestsSeen > 0 && Array.isArray(view.mix.items) && view.mix.items.length > 0) {
-            const fullMix = await collectAllMixPages(page, view.mix, deadline);
-            return { playback: null, mix: fullMix };
-          }
-        } else {
-          const match = videoPath.exec(view.path);
-          if (!match || match[1] !== target.id) break;
-          if (view.playback && view.playback.id === target.id && Array.isArray(view.playback.variants)) {
-            let fullMix = null;
-            if (resolveCollection && view.mix && view.mix.mixId) {
-              fullMix = await collectAllMixPages(page, view.mix, deadline);
+      if (useEventReady) {
+        // Avoid calling synchronous page.execute() while Douyin's __ac_nonce challenge page
+        // may reload or while collection pagination is running; wait asynchronously via
+        // url-changed hash signal, then perform a single fast in-memory read.
+        const waitBudget = Math.min(30000, Math.max(5000, deadline - Date.now() - 8000));
+        signalWatcher = await waitForReadySignal(page, waitBudget);
+        await page.goto(url, { waitUntil: "domcontentloaded", timeoutMs: 15000 });
+        const ready = await signalWatcher.wait();
+        if (ready) {
+          const view = await page.execute(() => ({
+            origin: location.origin,
+            path: location.pathname,
+            playback: window.__gopeedDouyinPlayback || null,
+            mix: window.__gopeedDouyinMix || null,
+          }));
+          if (view && view.origin === "https://" + desktopHost) {
+            if (isCollectionPage) {
+              const match = desktopCollectionPath.exec(view.path);
+              if (match && match[1] === target.mixId &&
+                  view.mix && view.mix.mixId === target.mixId &&
+                  Array.isArray(view.mix.items) && view.mix.items.length > 0) {
+                return { playback: null, mix: view.mix };
+              }
+            } else {
+              const match = videoPath.exec(view.path);
+              if (match && match[1] === target.id &&
+                  view.playback && view.playback.id === target.id &&
+                  Array.isArray(view.playback.variants)) {
+                const fullMix = resolveCollection && view.mix && view.mix.mixId ? view.mix : null;
+                return { playback: view.playback, mix: fullMix };
+              }
             }
-            return { playback: view.playback, mix: fullMix };
           }
         }
-        if (attempt < 17) await new Promise((resolve) => setTimeout(resolve, 450));
+      } else {
+        await page.goto(url, { waitUntil: "domcontentloaded", timeoutMs: 12000 });
+
+        for (let attempt = 0; attempt < 18; attempt++) {
+          let view;
+          try {
+            view = await page.execute(() => ({
+              origin: location.origin,
+              path: location.pathname,
+              playback: window.__gopeedDouyinPlayback || null,
+              mix: window.__gopeedDouyinMix || null,
+            }));
+          } catch (_) {
+            if (attempt < 17) await new Promise((resolve) => setTimeout(resolve, 450));
+            continue;
+          }
+          if (view.origin !== "https://" + desktopHost) break;
+
+          if (isCollectionPage) {
+            const match = desktopCollectionPath.exec(view.path);
+            if (!match || match[1] !== target.mixId) break;
+            if (view.mix && view.mix.mixId === target.mixId &&
+                view.mix.requestsSeen > 0 && Array.isArray(view.mix.items) && view.mix.items.length > 0) {
+              const fullMix = await collectAllMixPages(page, view.mix, deadline);
+              return { playback: null, mix: fullMix };
+            }
+          } else {
+            const match = videoPath.exec(view.path);
+            if (!match || match[1] !== target.id) break;
+            if (view.playback && view.playback.id === target.id && Array.isArray(view.playback.variants)) {
+              let fullMix = null;
+              if (resolveCollection && view.mix && view.mix.mixId) {
+                fullMix = await collectAllMixPages(page, view.mix, deadline);
+              }
+              return { playback: view.playback, mix: fullMix };
+            }
+          }
+          if (attempt < 17) await new Promise((resolve) => setTimeout(resolve, 450));
+        }
       }
     } catch (_) {
       // A page that cannot load and a page with no public playback data both fail here.
     } finally {
+      if (signalWatcher) signalWatcher.cleanup();
       if (page) {
         try { await page.close(); } catch (_) {}
       }
